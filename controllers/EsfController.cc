@@ -30,7 +30,6 @@ void EsfController::createDraft(const HttpRequestPtr& req, std::function<void(co
 
   auto db = drogon::app().getDbClient();
 
-  // проверяем что user участник договора (seller)
   db->execSqlAsync(
     "SELECT buyer_id::text, seller_id::text FROM contracts WHERE id=$1::uuid",
     [=](const drogon::orm::Result& r){
@@ -74,7 +73,7 @@ void EsfController::sendEsf(const HttpRequestPtr& req, std::function<void(const 
   auto tr = db->newTransaction();
 
   tr->execSqlAsync(
-    "SELECT e.status, e.payload::text, c.buyer_id::text, c.seller_id::text "
+    "SELECT e.status, c.buyer_id::text, c.seller_id::text, c.status AS contract_status "
     "FROM esf_documents e JOIN contracts c ON c.id=e.contract_id "
     "WHERE e.id=$1::uuid AND e.contract_id=$2::uuid FOR UPDATE",
     [=](const drogon::orm::Result& r) mutable {
@@ -82,22 +81,38 @@ void EsfController::sendEsf(const HttpRequestPtr& req, std::function<void(const 
       std::string st=r[0]["status"].as<std::string>();
       std::string buyer=r[0]["buyer_id"].as<std::string>();
       std::string seller=r[0]["seller_id"].as<std::string>();
+      std::string cst=r[0]["contract_status"].as<std::string>();
+
       if(!isParticipant(uid,buyer,seller)) return cb(jsonErr("forbidden",403));
       if(uid!=seller && role!="admin") return cb(jsonErr("only contract seller can send ESF",403));
-      if(st!="draft" && st!="sent") return cb(jsonErr("wrong status",400));
+      if(st!="draft" && st!="sent") return cb(jsonErr("wrong esf status",400));
 
-      std::string payloadText = r[0]["payload"].isNull() ? "{}" : r[0]["payload"].as<std::string>();
+      // по правилам: ESF можно выпускать после delivered
+      if(cst!="delivered" && role!="admin") return cb(jsonErr("contract must be delivered before ESF",400));
 
-      // 1) mark sent
+      // 1) mark ESF sent
       tr->execSqlAsync(
         "UPDATE esf_documents SET status='sent', updated_at=now() WHERE id=$1::uuid",
         [=](const drogon::orm::Result&) mutable {
+
           // 2) outbox -> issue
           tr->execSqlAsync(
             "INSERT INTO outbox_events(topic,payload) VALUES('esf.issue', jsonb_build_object('esf_id',$1))",
-            [cb, esfId](const drogon::orm::Result&){
-              Json::Value out; out["ok"]=true; out["status"]="sent"; out["esf_id"]=esfId;
-              cb(HttpResponse::newHttpJsonResponse(out));
+            [=](const drogon::orm::Result&) mutable {
+
+              // 3) contract: delivered -> completed
+              tr->execSqlAsync(
+                "UPDATE contracts SET status='completed', completed_at=now() "
+                "WHERE id=$1::uuid AND status='delivered'",
+                [=](const drogon::orm::Result&) mutable {
+                  Json::Value out; out["ok"]=true; out["status"]="sent"; out["esf_id"]=esfId; out["contract_status"]="completed";
+                  cb(HttpResponse::newHttpJsonResponse(out));
+                },
+                [cb](const drogon::orm::DrogonDbException& e){
+                  cb(jsonErr(e.base().what(),500));
+                },
+                contractId
+              );
             },
             [cb](const drogon::orm::DrogonDbException& e){
               cb(jsonErr(e.base().what(),500));

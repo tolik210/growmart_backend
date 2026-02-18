@@ -119,16 +119,17 @@ void ContractsSignController::postSignature(const HttpRequestPtr& req,
   auto body = req->getJsonObject();
   if (!body) return cb(jsonErr("bad json", 400));
 
-  std::string sigB64 = (*body).get("signature_base64","").asString();
+  std::string sigB64  = (*body).get("signature_base64","").asString();
   std::string certB64 = (*body).get("cert_base64","").asString();   // optional
   if (sigB64.empty()) return cb(jsonErr("signature_base64 required", 400));
 
   auto db = drogon::app().getDbClient();
 
+  // читаем контракт (участник/роль)
   db->execSqlAsync(
     "SELECT c.id::text, c.product_id::text, c.buyer_id::text, c.seller_id::text, "
-    "c.qty::float8 AS qty, c.created_at::text, c.unit_price::float8 AS unit_price, "
-    "c.total_amount::float8 AS total_amount, c.currency "
+    "c.qty::float8 AS qty, c.created_at::text, c.status, "
+    "c.unit_price::float8 AS unit_price, c.total_amount::float8 AS total_amount, c.currency "
     "FROM contracts c WHERE c.id=$1::uuid",
     [=](const drogon::orm::Result& r) mutable {
       if (r.empty()) return cb(jsonErr("not found", 404));
@@ -159,8 +160,11 @@ void ContractsSignController::postSignature(const HttpRequestPtr& req,
         std::string subject = !dn.empty() ? dn : (!cn.empty() ? cn : org);
         std::string iinBin = !iin.empty() ? iin : bin;
 
+        // ВАЖНО: подпись + проставление signed_at + перевод status делаем транзакционно
+        auto tr = drogon::app().getDbClient()->newTransaction();
+
         // 3) сохраняем verified=true
-        db->execSqlAsync(
+        tr->execSqlAsync(
           "INSERT INTO contract_signatures(contract_id, signer_user_id, signer_role, algo, signature_base64, cert_base64, subject, iin_bin, verified) "
           "VALUES($1::uuid,$2::uuid,$3,'CMS',$4, NULLIF($5,''), NULLIF($6,''), NULLIF($7,''), true) "
           "ON CONFLICT(contract_id, signer_user_id, signer_role) "
@@ -168,19 +172,41 @@ void ContractsSignController::postSignature(const HttpRequestPtr& req,
           "subject=EXCLUDED.subject, iin_bin=EXCLUDED.iin_bin, verified=true "
           "RETURNING id::text",
           [=](const drogon::orm::Result& rr) mutable {
-            // 4) ставим timestamp подписания в contracts (только при verified=true)
+
+            // 4) ставим timestamp подписания в contracts
             std::string col = (signerRole=="buyer") ? "signed_by_buyer_at" : "signed_by_seller_at";
-            db->execSqlAsync(
+            tr->execSqlAsync(
               ("UPDATE contracts SET "+col+"=now() WHERE id=$1::uuid").c_str(),
               [=](const drogon::orm::Result&) mutable {
-                Json::Value out;
-                out["ok"]=true;
-                out["signature_id"]=rr[0]["id"].as<std::string>();
-                out["signer_role"]=signerRole;
-                out["verified"]=true;
-                out["iin_bin"]=iinBin;
-                out["subject"]=subject;
-                cb(drogon::HttpResponse::newHttpJsonResponse(out));
+
+                // 5) переводим status в signed ТОЛЬКО если есть обе подписи
+                // (и только из draft; если уже active/delivered — не трогаем)
+                tr->execSqlAsync(
+                  "UPDATE contracts "
+                  "SET status='signed' "
+                  "WHERE id=$1::uuid "
+                  "  AND status='draft' "
+                  "  AND signed_by_buyer_at IS NOT NULL "
+                  "  AND signed_by_seller_at IS NOT NULL "
+                  "RETURNING status",
+                  [=](const drogon::orm::Result& rs) mutable {
+                    std::string newStatus = rs.empty() ? "" : rs[0]["status"].as<std::string>();
+
+                    Json::Value out;
+                    out["ok"]=true;
+                    out["signature_id"]=rr[0]["id"].as<std::string>();
+                    out["signer_role"]=signerRole;
+                    out["verified"]=true;
+                    out["iin_bin"]=iinBin;
+                    out["subject"]=subject;
+                    if (!newStatus.empty()) out["contract_status"]=newStatus; // signed
+                    cb(drogon::HttpResponse::newHttpJsonResponse(out));
+                  },
+                  [cb](const drogon::orm::DrogonDbException& e){
+                    cb(jsonErr(std::string("db error: ")+e.base().what(), 500));
+                  },
+                  contractId
+                );
               },
               [cb](const drogon::orm::DrogonDbException& e){
                 cb(jsonErr(std::string("db error: ")+e.base().what(), 500));

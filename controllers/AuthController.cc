@@ -30,10 +30,6 @@ static std::string envOr(const char* k, const std::string& defv) {
   return v ? std::string(v) : defv;
 }
 
-static bool isProd() {
-  return envOr("APP_ENV", "dev") == "prod";
-}
-
 // --------------------------------------------------
 // SHA256 helper
 
@@ -45,11 +41,7 @@ static std::string sha256Hex(const std::string& s) {
     oss << std::hex << std::setw(2) << std::setfill('0') << (int)hash[i];
   return oss.str();
 }
-static std::string newJti() {
-  unsigned char buf[16];
-  RAND_bytes(buf, sizeof(buf));
-  return jwt_hmac::base64UrlEncode(std::string((char*)buf, sizeof(buf)));
-}
+
 // --------------------------------------------------
 // Password hashing: PBKDF2-HMAC-SHA256
 // format: pbkdf2$iters$salt_b64url$hash_b64url
@@ -107,37 +99,16 @@ static bool pbkdf2Verify(const std::string& password,
 }
 
 // --------------------------------------------------
-// Tokens
+// RNG base64url tokens
 
-static std::string newRefreshToken() {
-  unsigned char buf[32];
-  RAND_bytes(buf, sizeof(buf));
-  return jwt_hmac::base64UrlEncode(std::string((char*)buf, sizeof(buf)));
+static std::string newRandomB64Url(size_t nbytes) {
+  std::string raw; raw.resize(nbytes);
+  RAND_bytes(reinterpret_cast<unsigned char*>(&raw[0]), nbytes);
+  return jwt_hmac::base64UrlEncode(raw);
 }
 
-static std::string newJti() {
-  unsigned char buf[16];
-  RAND_bytes(buf, sizeof(buf));
-  return jwt_hmac::base64UrlEncode(std::string((char*)buf, sizeof(buf)));
-}
-
-static std::string getCookie(const drogon::HttpRequestPtr& req, const std::string& name) {
-  auto cookies = req->getCookies();
-  auto it = cookies.find(name);
-  return it == cookies.end() ? "" : it->second;
-}
-
-static void setRefreshCookie(const drogon::HttpResponsePtr& resp, const std::string& refresh) {
-  std::string cookie = "refresh_token=" + refresh + "; Path=/; HttpOnly; SameSite=Lax";
-  if (isProd()) cookie += "; Secure";
-  resp->addHeader("Set-Cookie", cookie);
-}
-
-static void clearRefreshCookie(const drogon::HttpResponsePtr& resp) {
-  std::string cookie = "refresh_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax";
-  if (isProd()) cookie += "; Secure";
-  resp->addHeader("Set-Cookie", cookie);
-}
+static std::string newJti() { return newRandomB64Url(16); }
+static std::string newRefreshToken() { return newRandomB64Url(32); }
 
 // --------------------------------------------------
 // Roles
@@ -197,7 +168,7 @@ void AuthController::registerUser(
 }
 
 // ==================================================
-// LOGIN (cookie refresh + user_sessions)
+// LOGIN (15m access + user_sessions row)
 
 void AuthController::login(
     const drogon::HttpRequestPtr& req,
@@ -223,41 +194,31 @@ void AuthController::login(
         std::string uid = r[0]["id"].as<std::string>();
         std::string role = r[0]["role"].as<std::string>();
 
-        // access token payload
+        std::string refresh = newRefreshToken();
+        std::string refreshHash = sha256Hex(refresh);
         std::string jti = newJti();
+
         Json::Value p;
         p["uid"] = uid;
         p["role"] = role;
         p["iin_bin"] = iin;
         p["jti"] = jti;
 
-        // 15 min
-        std::string token =
-            jwt_hmac::encode(p, envOr("JWT_SECRET", "dev"), 15 * 60);
-
-        // refresh
-        std::string refresh = newRefreshToken();
-        std::string refreshHash = sha256Hex(refresh);
+        // access = 15 минут
+        std::string access =
+            jwt_hmac::encode(p, envOr("JWT_SECRET", "dev"), 900);
 
         std::string ua = req->getHeader("User-Agent");
         std::string ip = req->getPeerAddr().toIp();
 
         db->execSqlAsync(
             "INSERT INTO user_sessions(user_id, refresh_token_hash, access_jti, user_agent, ip, expires_at) "
-            "VALUES($1::uuid,$2,$3,$4,$5::inet, now()+interval '30 days')",
+            "VALUES($1::uuid,$2,$3,$4, NULLIF($5,'')::inet, now()+interval '30 days')",
             [=](const drogon::orm::Result&) {
               Json::Value out;
-              out["access_token"] = token;
-
-              Json::Value u;
-              u["id"] = uid;
-              u["role"] = role;
-              u["iin_bin"] = iin;
-              out["user"] = u;
-
-              auto resp = drogon::HttpResponse::newHttpJsonResponse(out);
-              setRefreshCookie(resp, refresh);
-              cb(resp);
+              out["access_token"] = access;
+              out["refresh_token"] = refresh;
+              cb(drogon::HttpResponse::newHttpJsonResponse(out));
             },
             [cb](const drogon::orm::DrogonDbException& e) {
               cb(jsonErr(e.base().what(), 500));
@@ -271,7 +232,7 @@ void AuthController::login(
 }
 
 // ==================================================
-// ME (from JWT attrs)
+// ME
 
 void AuthController::me(
     const drogon::HttpRequestPtr& req,
@@ -292,22 +253,27 @@ void AuthController::me(
 }
 
 // ==================================================
-// REFRESH (cookie refresh_token -> new access + update access_jti)
+// REFRESH: refresh_token -> session -> new access+jti -> update session.access_jti
 
 void AuthController::refresh(
     const drogon::HttpRequestPtr& req,
     std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
 
-  std::string refresh = getCookie(req, "refresh_token");
-  if (refresh.empty()) return cb(jsonErr("no refresh cookie", 401));
+  auto body = req->getJsonObject();
+  if (!body) return cb(jsonErr("bad json", 400));
 
-  std::string hash = sha256Hex(refresh);
+  std::string refresh = (*body)["refresh_token"].asString();
+  if (refresh.empty()) return cb(jsonErr("refresh_token required", 400));
 
+  std::string refreshHash = sha256Hex(refresh);
   auto db = drogon::app().getDbClient();
+
   db->execSqlAsync(
       "SELECT s.id::text AS sid, u.id::text AS uid, u.role, u.iin_bin "
-      "FROM user_sessions s JOIN users u ON u.id=s.user_id "
-      "WHERE s.refresh_token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now()",
+      "FROM user_sessions s "
+      "JOIN users u ON u.id=s.user_id "
+      "WHERE s.refresh_token_hash=$1 "
+      "AND s.revoked_at IS NULL AND s.expires_at>now()",
       [=](const drogon::orm::Result& r) {
         if (r.empty())
           return cb(jsonErr("invalid refresh", 401));
@@ -318,21 +284,22 @@ void AuthController::refresh(
         std::string iin  = r[0]["iin_bin"].as<std::string>();
 
         std::string jti = newJti();
+
         Json::Value p;
         p["uid"] = uid;
         p["role"] = role;
         p["iin_bin"] = iin;
         p["jti"] = jti;
 
-        std::string token =
-            jwt_hmac::encode(p, envOr("JWT_SECRET", "dev"), 15 * 60);
+        std::string access =
+            jwt_hmac::encode(p, envOr("JWT_SECRET", "dev"), 900);
 
-        // update session access_jti
-        db->execSqlAsync(
+        auto db2 = drogon::app().getDbClient();
+        db2->execSqlAsync(
             "UPDATE user_sessions SET access_jti=$2 WHERE id=$1::uuid",
             [=](const drogon::orm::Result&) {
               Json::Value out;
-              out["access_token"] = token;
+              out["access_token"] = access;
               cb(drogon::HttpResponse::newHttpJsonResponse(out));
             },
             [cb](const drogon::orm::DrogonDbException& e) {
@@ -343,41 +310,34 @@ void AuthController::refresh(
       [cb](const drogon::orm::DrogonDbException& e) {
         cb(jsonErr(e.base().what(), 500));
       },
-      hash);
+      refreshHash);
 }
 
 // ==================================================
-// LOGOUT (revoke by cookie refresh + clear cookie)
+// LOGOUT: revoke session by refresh_token
 
 void AuthController::logout(
     const drogon::HttpRequestPtr& req,
     std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
 
-  std::string refresh = getCookie(req, "refresh_token");
-  auto resp = drogon::HttpResponse::newHttpJsonResponse(Json::Value());
-  clearRefreshCookie(resp);
+  auto body = req->getJsonObject();
+  if (!body) return cb(jsonErr("bad json", 400));
 
-  if (refresh.empty()) {
-    Json::Value out; out["ok"] = true;
-    resp->setBody(out.toStyledString());
-    return cb(resp);
-  }
+  std::string refresh = (*body)["refresh_token"].asString();
+  if (refresh.empty()) return cb(jsonErr("refresh_token required", 400));
 
-  std::string hash = sha256Hex(refresh);
+  std::string refreshHash = sha256Hex(refresh);
+
   auto db = drogon::app().getDbClient();
   db->execSqlAsync(
-      "UPDATE user_sessions SET revoked_at=now() WHERE refresh_token_hash=$1 AND revoked_at IS NULL",
+      "UPDATE user_sessions SET revoked_at=now() "
+      "WHERE refresh_token_hash=$1 AND revoked_at IS NULL",
       [=](const drogon::orm::Result&) {
         Json::Value out; out["ok"] = true;
-        auto r2 = drogon::HttpResponse::newHttpJsonResponse(out);
-        clearRefreshCookie(r2);
-        cb(r2);
+        cb(drogon::HttpResponse::newHttpJsonResponse(out));
       },
-      [=](const drogon::orm::DrogonDbException&) {
-        Json::Value out; out["ok"] = true;
-        auto r2 = drogon::HttpResponse::newHttpJsonResponse(out);
-        clearRefreshCookie(r2);
-        cb(r2);
+      [cb](const drogon::orm::DrogonDbException& e) {
+        cb(jsonErr(e.base().what(), 500));
       },
-      hash);
+      refreshHash);
 }

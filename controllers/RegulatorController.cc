@@ -14,10 +14,18 @@ static bool isRegulator(const std::string& role){
 
 void RegulatorController::dashboard(const HttpRequestPtr& req,
                                     std::function<void(const HttpResponsePtr&)>&& cb) {
-  std::string role; try{ role=req->attributes()->get<std::string>("role"); }catch(...){ return cb(jsonErr("unauthorized",401)); }
-  if(!isRegulator(role)) return cb(jsonErr("forbidden",403));
-  auto role = req->attributes()->get<std::string>("role");
-  if (!isRegulator(role)) return cb(jsonErr("forbidden", 403));
+
+std::string role;
+try {
+  role = req->attributes()->get<std::string>("role");
+} catch (...) {
+  return cb(jsonErr("unauthorized",401));
+}
+
+if (!isRegulator(role))
+  return cb(jsonErr("forbidden",403));
+
+
 
   auto db = app().getDbClient();
   db->execSqlAsync(
